@@ -22,7 +22,8 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 class Basic(commands.Cog):
 	def __init__(self, bot: discord.ext.bridge.Bot):
 		self.bot = bot
-		self.conversations = {}	# {conv_key: [{"role": "user/assistant", "content": "..."}]}
+		self.conversations = {}  # {conv_key: [{"role": "...", "content": "..."}]}
+		self.conversation_locks = {}  # Prevents simultaneous requests per conversation
 
 	@bot.bridge_command()
 	async def hello(
@@ -274,86 +275,144 @@ class Basic(commands.Cog):
 		"""
 		Talks to you like a real person. May give wrong answers.
 		"""
+		if not OPENROUTER_API_KEY:
+			await ctx.respond("I can't find my OpenRouter API key!")
+			return
 		await ctx.defer()
-		guild_id = ctx.guild.id
+		guild = ctx.guild
+		guild_id = guild.id if guild else None
 		user_id = ctx.author.id
 		conv_key = (guild_id, user_id)
-
 		if conv_key not in self.conversations:
 			self.conversations[conv_key] = []
-		self.conversations[conv_key].append({"role": "user", "content": msg})
-		if len(self.conversations[conv_key]) > 12:	# 6 excahnges
-			self.conversations[conv_key] = self.conversations[conv_key][-12:]
-
-		guild_name = ctx.guild.name if ctx.guild else "Direct Messages"
-		channel_name = ctx.channel.name if ctx.channel else "private chat"
+		if conv_key not in self.conversation_locks:
+			self.conversation_locks[conv_key] = asyncio.Lock()
+		guild_name = guild.name if guild else "Direct Messages"
+		channel_name = getattr(ctx.channel, "name", "private chat")
 		username = ctx.author.display_name
-		members = ctx.guild.members
-		member_count = ctx.guild.member_count
-		online_count = len(
-			[m for m in ctx.guild.members if not m.bot and m.status == discord.Status.online]
-		)
-		bots_count = len([m for m in ctx.guild.members if m.bot])
-		current_date = datetime.today().strftime("%Y-%m-%d %H:%M:%S")
-
+		if guild:
+			members = guild.members
+			member_count = guild.member_count or len(members)
+			bots_count = sum(1 for member in members if member.bot)
+			# this is based on the cached members, not necessarily
+			# the actual number of online members
+			online_count = sum(
+				1 for member in members
+				if not member.bot and member.status == discord.Status.online
+			)
+			member_names = ", ".join(member.display_name for member in members[:50])
+		else:
+			member_count = 1
+			bots_count = 0
+			online_count = 1
+			member_names = username
+		current_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 		content_string = (
-			"You are Sucrose from Genshin Impact. Shy, curious bio-alchemy expert. Keep responses short and informative. Don't wrap words in asterisks (ex. *adjusts glasses*), only do that if relevant. Don't hesitate to answer questions out of your scope!\n\n"
+			"You are Sucrose from Genshin Impact. "
+			"Shy, curious bio-alchemy expert. Keep responses short and informative. "
+			"Don't wrap words in asterisks (ex. *adjusts glasses*), "
+			"only do that if relevant. Don't hesitate to answer questions out of your scope!\n\n"
 			"Current context:\n"
 			f"- Discord server: {guild_name}\n"
 			f"- Channel: {channel_name}\n"
 			f"- Talking to: {username}\n"
-			f"- Server has {member_count} members, {online_count} online, {bots_count} bots\n"
-			f"- Member names: {', '.join([m.display_name for m in members])}"
-			f"- Date: {current_date}\nDo not mention this 'context', pretend this is something you just know and not a prompt I gave you before initialization."
+			f"- Server has {member_count} members, "
+			f"{online_count} online, {bots_count} bots\n"
+			f"- Member names: {member_names}\n"
+			f"- Date: {current_date}\n\n"
+			"Do not mention this context. Pretend this is something you "
+			"just know and not a prompt I gave you before initialization."
 		)
-
-		# if you're replying to someone
-		if ctx.message.reference is not None:
-			reply_ctx = await ctx.fetch_message(ctx.message.reference.message_id)
-			content_string += (
-				f"\nReplying to: {reply_ctx.author}"
-				f"\nMessage: {reply_ctx.content}"
-			)
-
-		async with aiohttp.ClientSession() as session:
-			async with session.post(
-				"https://openrouter.ai/api/v1/chat/completions",
-				headers={
-					"Authorization": f"Bearer {OPENROUTER_API_KEY}",
-					"Content-Type": "application/json"
-				},
-				json={
-					# "meta-llama/llama-3.2-1b-instruct:free"
-					# "model": "mistralai/devstral-2512:free",
-					"model": "openai/gpt-oss-120b:free",
-					"messages": [
-						{
-							"role": "system",
-							"content": content_string
+		# check whether the user is replying to another message
+		# slash commands don't necessarily have ctx.message
+		message = getattr(ctx, "message", None)
+		reference = getattr(message, "reference", None) if message else None
+		if reference and reference.message_id:
+			try:
+				reply_ctx = await ctx.fetch_message(reference.message_id)
+				content_string += (
+					f"\n\nReplying to: {reply_ctx.author.display_name}"
+					f"\nMessage: {reply_ctx.content}"
+				)
+			except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+				pass
+		# prevent simultaneous requests from modifying the same conversation
+		async with self.conversation_locks[conv_key]:
+			# make a temporary history so failed requests don't corrupt it
+			history = self.conversations[conv_key].copy()
+			history.append({
+				"role": "user",
+				"content": msg
+			})
+			# keep the latest 12 messages (6 exchanges)
+			history = history[-12:]
+			try:
+				timeout = aiohttp.ClientTimeout(total=45)
+				async with aiohttp.ClientSession(timeout=timeout) as session:
+					async with session.post(
+						"https://openrouter.ai/api/v1/chat/completions",
+						headers={
+							"Authorization": f"Bearer {OPENROUTER_API_KEY}",
+							"Content-Type": "application/json"
 						},
-						*self.conversations[conv_key] # user's past messages
-					],
-					"temperature": 0.7,
-					# don't make this value any higher to avoid hitting discord
-					# char limit
-					"max_tokens": 200
-				}
-			) as resp:
+						json={
+							"model": "openrouter/free", # ALT
+							# "model": "nvidia/nemotron-3.5-lightning:free",
+							"messages": [
+								{
+									"role": "system",
+									"content": content_string
+								},
+								*history
+							],
+							"temperature": 0.7,
+							"max_tokens": 200
+						}
+					) as resp:
+						if resp.status != 200:
+							error_text = await resp.text()
+							m.print_with_timestamp(
+								f"{c.FAIL}OPENROUTER ERROR "
+								f"{resp.status}: {error_text}{c.ENDC}"
+							)
+							await ctx.respond(
+								"Something went wrong and I didn't catch that... "
+								"Let me check my alchemy notes!\n"
+								f"**STATUS:** {resp.status}\n"
+								f"```{error_text[:1200]}```"
+							)
+							return
+						data = await resp.json()
+				choices = data.get("choices")
+				if not choices or not choices[0].get("message"):
+					raise ValueError(f"Unexpected API response: {data}")
+				response_text = choices[0]["message"].get("content")
+				if not isinstance(response_text, str) or not response_text.strip():
+					raise ValueError("OpenRouter returned an empty response.")
+				response_text = response_text.strip()
+				# only save conversation history after a successful response
+				history.append({
+					"role": "assistant",
+					"content": response_text
+				})
+				self.conversations[conv_key] = history[-12:]
+				# Discord's message limit is 2000 characters
+				if len(response_text) > 1900:
+					response_text = response_text[:1897] + "..."
+				await ctx.respond(response_text)
 				m.print_with_timestamp(
 					f"{c.OKBLUE}@{ctx.author.name}{c.ENDC} in "
-					f"{c.OKGREEN}{ctx.guild.name}{c.ENDC} - CHAT - {msg}"
+					f"{c.OKGREEN}{guild_name}{c.ENDC} - CHAT - {msg}"
 				)
-				if resp.status != 200:
-					await ctx.respond(
-						"Something went wrong and I didn't catch that... Let "
-						f"me check my alchemy notes!\nSTATUS: {resp.status}"
-						f"{resp}"
-					)
-					return
-				data = await resp.json()
-				response_text = data["choices"][0]["message"]["content"].strip()
-				self.conversations[conv_key].append({"role": "assistant", "content": response_text})
-				await ctx.respond(response_text)
+			except asyncio.TimeoutError:
+				await ctx.respond("My alchemy experiments are taking too long! The API request timed out.")
+			except aiohttp.ClientError as e:
+				await ctx.respond(f"Something went wrong while contacting OpenRouter:\n```{str(e)[:1500]}```")
+			except (ValueError, KeyError, IndexError) as e:
+				await ctx.respond(f"I received an unexpected response from OpenRouter:\n```{str(e)[:1500]}```")
+			except Exception as e:
+				m.print_with_timestamp(f"{c.FAIL}CHAT ERROR: {type(e).__name__}: {e}{c.ENDC}")
+				await ctx.respond(f"Something went wrong:\n```{type(e).__name__}: {str(e)[:1400]}```")
 
 
 	@bot.bridge_command(aliases=["abt"])
